@@ -1,6 +1,6 @@
 module github.com/timfallmk/framework-led-matrix-daemon
 
-go 1.27.3
+go 1.27.5
 
 require (
 	fyne.io/fyne/v2 v2.8.2
