@@ -10,7 +10,9 @@ import (
 	"github.com/takama/daemon"
 
 	"github.com/timfallmk/framework-led-matrix-daemon/internal/config"
+	"github.com/timfallmk/framework-led-matrix-daemon/internal/stats"
 	"github.com/timfallmk/framework-led-matrix-daemon/internal/testutils"
+	"github.com/timfallmk/framework-led-matrix-daemon/internal/visualizer"
 )
 
 // MockDaemon implements a mock daemon for testing service management.
@@ -269,6 +271,108 @@ func TestServiceConfigReload(t *testing.T) {
 		if thresholds.CPUCritical != 90.0 {
 			t.Errorf("Reload should update CPU critical threshold to 90.0, got %.1f", thresholds.CPUCritical)
 		}
+	}
+}
+
+// fakeMultiDisplay records the calls made by a MultiVisualizer. The embedded
+// interface covers methods these tests do not exercise.
+type fakeMultiDisplay struct {
+	visualizer.MultiDisplayManagerInterface
+	statuses   []string
+	updateRate time.Duration
+	brightness byte
+}
+
+func (f *fakeMultiDisplay) UpdateStatus(status string) error {
+	f.statuses = append(f.statuses, status)
+
+	return nil
+}
+
+func (f *fakeMultiDisplay) SetBrightness(level byte) error {
+	f.brightness = level
+
+	return nil
+}
+
+func (f *fakeMultiDisplay) SetUpdateRate(rate time.Duration) {
+	f.updateRate = rate
+}
+
+func newMultiMatrixService(t *testing.T) (*Service, *fakeMultiDisplay) {
+	t.Helper()
+
+	cfg := config.DefaultConfig()
+
+	service, err := NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+
+	t.Cleanup(service.cancel)
+
+	display := &fakeMultiDisplay{}
+	service.collector = stats.NewCollector(time.Second)
+	service.multiVisualizer = visualizer.NewMultiVisualizer(display, cfg)
+	service.usingMultiple = true
+
+	return service, display
+}
+
+func TestReloadConfigUpdatesMultiVisualizer(t *testing.T) {
+	service, display := newMultiMatrixService(t)
+
+	newCfg := config.DefaultConfig()
+	newCfg.Display.Mode = "status"
+	newCfg.Display.UpdateRate = 250 * time.Millisecond
+	newCfg.Matrix.Brightness = 42
+	newCfg.Stats.Thresholds.CPUWarning = 55
+
+	service.SetConfigLoader(func() (*config.Config, error) { return newCfg, nil })
+
+	if err := service.reloadConfig(); err != nil {
+		t.Fatalf("reloadConfig() error = %v", err)
+	}
+
+	if service.config != newCfg {
+		t.Error("reloadConfig() should store the loaded config")
+	}
+
+	if display.updateRate != newCfg.Display.UpdateRate {
+		t.Errorf("update rate = %v, want %v", display.updateRate, newCfg.Display.UpdateRate)
+	}
+
+	if display.brightness != 42 {
+		t.Errorf("brightness = %d, want 42", display.brightness)
+	}
+
+	if got := service.collector.GetThresholds().CPUWarning; got != 55 {
+		t.Errorf("CPU warning threshold = %.1f, want 55", got)
+	}
+
+	// The reloaded mode must drive the next render
+	if err := service.multiVisualizer.UpdateDisplay(&stats.StatsSummary{}); err != nil {
+		t.Fatalf("UpdateDisplay() error = %v", err)
+	}
+
+	if len(display.statuses) != 1 {
+		t.Errorf("got %d status updates after switching to status mode, want 1", len(display.statuses))
+	}
+}
+
+func TestReloadConfigKeepsConfigOnLoadError(t *testing.T) {
+	service, display := newMultiMatrixService(t)
+	original := service.config
+	loadErr := errors.New("bad config")
+
+	service.SetConfigLoader(func() (*config.Config, error) { return nil, loadErr })
+
+	if err := service.reloadConfig(); !errors.Is(err, loadErr) {
+		t.Fatalf("reloadConfig() error = %v, want %v", err, loadErr)
+	}
+
+	if service.config != original || display.updateRate != 0 {
+		t.Error("a failed reload must leave the running config untouched")
 	}
 }
 

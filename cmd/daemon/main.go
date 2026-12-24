@@ -45,16 +45,9 @@ func main() {
 		os.Exit(0)
 	}
 
-	cfg, err := loadConfiguration()
+	cfg, err := loadEffectiveConfiguration()
 	if err != nil {
 		logging.Error("failed to load configuration", "error", err)
-		os.Exit(1)
-	}
-
-	applyCommandLineOverrides(cfg)
-
-	if err = cfg.Validate(); err != nil {
-		logging.Error("invalid configuration after command-line overrides", "error", err)
 		os.Exit(1)
 	}
 
@@ -71,6 +64,9 @@ func main() {
 		logging.Error("failed to create service", "error", err)
 		os.Exit(1)
 	}
+
+	// Reload from the same file and with the same overrides as startup
+	service.SetConfigLoader(loadEffectiveConfiguration)
 
 	switch command {
 	case "run":
@@ -132,6 +128,23 @@ func main() {
 		showUsage()
 		os.Exit(1)
 	}
+}
+
+// loadEffectiveConfiguration loads the configuration file, applies command-line
+// overrides, and validates the result. It is used at startup and on reload.
+func loadEffectiveConfiguration() (*config.Config, error) {
+	cfg, err := loadConfiguration()
+	if err != nil {
+		return nil, err
+	}
+
+	applyCommandLineOverrides(cfg)
+
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid configuration after command-line overrides: %w", err)
+	}
+
+	return cfg, nil
 }
 
 func loadConfiguration() (*config.Config, error) {
