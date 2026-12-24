@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/timfallmk/framework-led-matrix-daemon/internal/config"
@@ -84,6 +85,43 @@ func TestLoadConfiguration(t *testing.T) {
 				t.Error("Expected config but got nil")
 			}
 		})
+	}
+}
+
+func TestLoadEffectiveConfiguration(t *testing.T) {
+	oldPath, oldMode := *configPath, *displayMode
+
+	t.Cleanup(func() { *configPath, *displayMode = oldPath, oldMode })
+
+	path := filepath.Join(t.TempDir(), "custom.yaml")
+	*configPath = path
+	*displayMode = "status"
+
+	// Loading twice mirrors startup followed by a reload of the edited file
+	for _, metric := range []string{"memory", "disk"} {
+		data := "display:\n  mode: gradient\n  primary_metric: " + metric + "\n"
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatalf("WriteFile() error = %v", err)
+		}
+
+		cfg, err := loadEffectiveConfiguration()
+		if err != nil {
+			t.Fatalf("loadEffectiveConfiguration() error = %v", err)
+		}
+
+		if cfg.Display.PrimaryMetric != metric {
+			t.Errorf("primary metric = %q, want %q from -config file", cfg.Display.PrimaryMetric, metric)
+		}
+
+		if cfg.Display.Mode != "status" {
+			t.Errorf("mode = %q, want command-line override %q", cfg.Display.Mode, "status")
+		}
+	}
+
+	*displayMode = "bogus"
+
+	if _, err := loadEffectiveConfiguration(); err == nil {
+		t.Error("loadEffectiveConfiguration() should reject an invalid override")
 	}
 }
 

@@ -46,6 +46,7 @@ type Service struct {
 	apiDone          chan struct{}      // Closed when API server goroutine exits
 	cancel           context.CancelFunc
 	config           *config.Config
+	configLoader     func() (*config.Config, error) // Set before Start; nil uses the default config path
 	stopCh           chan struct{}
 	wg               sync.WaitGroup
 	stopOnce         sync.Once
@@ -106,6 +107,13 @@ func NewService(cfg *config.Config) (*Service, error) {
 	}
 
 	return service, nil
+}
+
+// SetConfigLoader sets the function used to load the configuration on reload (SIGHUP).
+// It should resolve the configuration the same way it was resolved at startup, so that
+// a reload honors the same file and overrides. It must be called before Start.
+func (s *Service) SetConfigLoader(loader func() (*config.Config, error)) {
+	s.configLoader = loader
 }
 
 // Initialize sets up the service components including LED matrix connections,
@@ -326,7 +334,7 @@ func (s *Service) Start() error {
 			Health:     s.healthMonitor,
 			Display:    s,
 		})
-		s.apiServer.ConfigUpdateFunc = s.applyConfigFromAPI
+		s.apiServer.ConfigUpdateFunc = s.applyConfig
 
 		apiCtx, apiCancel := context.WithCancel(s.ctx)
 		s.apiCancel = apiCancel
@@ -614,7 +622,12 @@ func (s *Service) handleSignals() {
 func (s *Service) reloadConfig() error {
 	timer := s.metricsCollector.StartTimer("config_reload_duration", nil)
 
-	newConfig, err := config.LoadConfig("")
+	loadConfig := s.configLoader
+	if loadConfig == nil {
+		loadConfig = func() (*config.Config, error) { return config.LoadConfig("") }
+	}
+
+	newConfig, err := loadConfig()
 	if err != nil {
 		duration := timer.StopWithSuccess(false)
 		s.appMetrics.RecordConfigReload(false, duration)
@@ -625,10 +638,6 @@ func (s *Service) reloadConfig() error {
 	oldAPIEnabled := s.config.API.Enabled
 	oldSocketPath := s.config.API.SocketPath
 
-	s.mu.Lock()
-	s.config = newConfig
-	s.mu.Unlock()
-
 	s.collector.SetThresholds(stats.Thresholds{
 		CPUWarning:     newConfig.Stats.Thresholds.CPUWarning,
 		CPUCritical:    newConfig.Stats.Thresholds.CPUCritical,
@@ -638,9 +647,7 @@ func (s *Service) reloadConfig() error {
 		DiskCritical:   newConfig.Stats.Thresholds.DiskCritical,
 	})
 
-	if s.visualizer != nil {
-		s.visualizer.UpdateConfig(newConfig)
-	}
+	s.applyConfig(newConfig)
 
 	// Restart API server if the enabled flag or socket path changed
 	apiSettingsChanged := oldAPIEnabled != newConfig.API.Enabled || oldSocketPath != newConfig.API.SocketPath
@@ -677,7 +684,7 @@ func (s *Service) reloadConfig() error {
 				Health:     s.healthMonitor,
 				Display:    s,
 			})
-			s.apiServer.ConfigUpdateFunc = s.applyConfigFromAPI
+			s.apiServer.ConfigUpdateFunc = s.applyConfig
 
 			apiCtx, apiCancel := context.WithCancel(s.ctx)
 			s.apiCancel = apiCancel
@@ -842,9 +849,9 @@ func (s *Service) IsMultiMatrix() bool {
 	return s.usingMultiple
 }
 
-// applyConfigFromAPI is the callback for api.Server.ConfigUpdateFunc.
-// It applies a config update received via the API to the running daemon.
-func (s *Service) applyConfigFromAPI(cfg *config.Config) {
+// applyConfig stores a new configuration and applies it to the active visualizer.
+// It is used for SIGHUP reloads and as the api.Server.ConfigUpdateFunc callback.
+func (s *Service) applyConfig(cfg *config.Config) {
 	s.mu.Lock()
 	s.config = cfg
 	vis := s.visualizer
